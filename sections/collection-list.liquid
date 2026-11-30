@@ -55,6 +55,12 @@
               endfor
             endif
 
+            if section.settings.title != blank
+              assign card_heading_tag = 'h3'
+            else
+              assign card_heading_tag = 'h2'
+            endif
+
             for block in section.blocks
               assign collection = collections[block.settings.collection]
 
@@ -63,7 +69,7 @@
               endif
 
               unless collection == blank
-                render 'collection-block', collection: collection, subheading: block.settings.subheading, button_label: block.settings.button_label, custom_attrs: block.shopify_attributes, custom_image: block.settings.image, custom_aspect_ratio: chosen_aspect_ratio, settings_object: section.settings, tag: block.settings.tag
+                render 'collection-block', collection: collection, subheading: block.settings.subheading, button_label: block.settings.button_label, custom_attrs: block.shopify_attributes, custom_image: block.settings.image, custom_aspect_ratio: chosen_aspect_ratio, settings_object: section.settings, tag: block.settings.tag, heading_tag: card_heading_tag
               else
                 render 'onboarding-collection-block', forloop: forloop, settings_object: section.settings
               endunless

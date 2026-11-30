@@ -323,7 +323,7 @@
                             {% for child_link in link.links %}
                               <div class="search-recommendations__item search-recommendations__item--type-{{ child_link.type }}" data-type="">
                                 {% if child_link.type == 'collection_link' %}
-                                  {% render 'collection-block', collection: child_link.object, custom_aspect_ratio: collection_aspect_ratio, manual_loading: true %}
+                                  {% render 'collection-block', collection: child_link.object, custom_aspect_ratio: collection_aspect_ratio, manual_loading: true, heading_tag: 'div' %}
                                 {% elsif child_link.type == 'product_link' %}
                                   {% render 'product-block', product: child_link.object, custom_aspect_ratio: product_aspect_ratio, manual_loading: true %}
                                 {% else %}
@@ -336,7 +336,7 @@
                       {% else %}
                         <div class="search-recommendations__item search-recommendations__item--type-{{ link.type }}">
                           {% if link.type == 'collection_link' %}
-                            {% render 'collection-block', collection: link.object, custom_aspect_ratio: collection_aspect_ratio, manual_loading: true %}
+                            {% render 'collection-block', collection: link.object, custom_aspect_ratio: collection_aspect_ratio, manual_loading: true, heading_tag: 'div' %}
                           {% elsif link.type == 'product_link' %}
                             {% render 'product-block', product: link.object, custom_aspect_ratio: product_aspect_ratio, manual_loading: true %}
                           {% else %}

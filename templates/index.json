@@ -248,7 +248,7 @@
             "heading_max_width": 15,
             "title_size": 60,
             "title_size_mobile": 32,
-            "use_h1": false,
+            "use_h1": true,
             "text": "<p>Most loved <strong>1.0 TOG sleep bags</strong> are perfect for restful nights.</p>",
             "enlarge_text": true,
             "button_label_1": "Shop 1.0 TOG Sleep Bags",
