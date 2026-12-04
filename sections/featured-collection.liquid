@@ -11,9 +11,11 @@
   <div class="container{% if section.settings.full_width %} container--no-max{% endif %}">
 
     <div class="hometitle">
+      {%- if section.settings.title != blank -%}
       <h2 class=" {{ section.settings.heading_size | default: 'h4' }} text-{{ section.settings.text_alignment}}" {%- render 'animation-attrs', attrs: 'data-cc-animate data-cc-animate-delay="0.3s"' -%}>
         <a class="has-paging__title" href="{{ collection.url }}">{{ section.settings.title | escape }}</a>
       </h2>
+      {%- endif -%}
       
       {% if section.settings.text != blank %}
         <div class="rte text-{{ section.settings.text_alignment}}" {%- render 'animation-attrs', attrs: animation_attrs -%}>{{ section.settings.text }}</div>
