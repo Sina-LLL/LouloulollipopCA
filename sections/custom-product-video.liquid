@@ -38,9 +38,47 @@
     const video = section && section.querySelector('.product-video__video');
     const button = section && section.querySelector('.product-video__sound');
     if (!video || !button) return;
+
+    // Clarity tracking: queue calls until Clarity loads (same stub Clarity's own snippet uses).
+    window.clarity = window.clarity || function () { (window.clarity.q = window.clarity.q || []).push(arguments); };
+    const sent = {};
+    const track = (name, tagValue) => {
+      if (sent[name]) return;
+      sent[name] = true;
+      window.clarity('event', name);
+      if (tagValue) window.clarity('set', 'pdp_video', tagValue);
+    };
+    window.clarity('set', 'pdp_video_product', {{ product.handle | json }});
+
+    let visible = false;
+    let watched = 0;
+    let last = null;
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver((entries) => {
+        visible = entries[0].isIntersecting;
+        if (visible) track('pdp_video_seen', 'seen');
+      }, { threshold: 0.5 }).observe(video);
+    }
+    video.addEventListener('timeupdate', () => {
+      const t = video.currentTime;
+      if (visible && !video.paused && last !== null && t > last && t - last < 2) watched += t - last;
+      last = t;
+      const d = video.duration;
+      if (!d || !isFinite(d)) return;
+      const pct = watched / d;
+      if (pct >= 0.25) track('pdp_video_25', '25');
+      if (pct >= 0.5) track('pdp_video_50', '50');
+      if (pct >= 0.75) track('pdp_video_75', '75');
+      if (pct >= 0.95) track('pdp_video_complete', 'complete');
+    });
+
     button.addEventListener('click', () => {
       video.muted = !video.muted;
-      if (!video.muted) video.play();
+      if (!video.muted) {
+        video.play();
+        track('pdp_video_unmuted');
+        window.clarity('set', 'pdp_video_unmuted', 'yes');
+      }
       button.setAttribute('aria-pressed', String(!video.muted));
       button.setAttribute('aria-label', video.muted ? 'Turn sound on' : 'Turn sound off');
     });
