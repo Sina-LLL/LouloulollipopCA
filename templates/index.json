@@ -20,14 +20,6 @@
             "label": ""
           }
         },
-        "collection_ngaEpL": {
-          "type": "collection",
-          "settings": {
-            "collection": "swaddle-wrap",
-            "image": "shopify://shop_images/Baby_Sleep_Sack_Swaddle_Wrap_Zipper_Detail_-_Magical_Dragons.jpg",
-            "label": "Swaddle Wraps"
-          }
-        },
         "collection_m8xPFH": {
           "type": "collection",
           "settings": {
@@ -41,6 +33,14 @@
           "settings": {
             "collection": "sleepers",
             "label": "Sleepers"
+          }
+        },
+        "collection_ngaEpL": {
+          "type": "collection",
+          "settings": {
+            "collection": "swaddle-wrap",
+            "image": "shopify://shop_images/Baby_Sleep_Sack_Swaddle_Wrap_Zipper_Detail_-_Magical_Dragons.jpg",
+            "label": "Swaddle Wraps"
           }
         },
         "collection_bgepzf": {
@@ -83,9 +83,9 @@
       },
       "block_order": [
         "collection_H8wgyR",
-        "collection_ngaEpL",
         "collection_m8xPFH",
         "collection_b9cNhg",
+        "collection_ngaEpL",
         "collection_bgepzf",
         "collection_DRa4yR",
         "collection_nT7naG",
