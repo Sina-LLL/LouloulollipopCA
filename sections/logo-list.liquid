@@ -1,3 +1,5 @@
+{%- comment -%} No logos (e.g. product template has no pr_mentions): hide the whole section, no placeholders {%- endcomment -%}
+{%- if section.blocks.size > 0 -%}
 <div id="section-id-{{ section.id }}" class="{% if section.settings.color_scheme != 'default' %}use-color-scheme use-color-scheme--{{ section.settings.color_scheme }} fully-padded-row--medium{% else %}fully-spaced-row--medium{% endif %}">
   {%- style -%}
     #section-id-{{ section.id }} .logo-list__logo-image {
@@ -194,6 +196,7 @@
     {%- endif -%}
   </div>
 </div>
+{%- endif -%}
 
 
 {% schema %}
