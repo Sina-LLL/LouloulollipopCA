@@ -1,757 +1,346 @@
 {%- unless template.name == 'cart' or settings.cart_type == 'page' -%}
 
-<!-- start of ethos join from cart script -->
-<!--
-  Manual install for themes whose cart is a drawer (the theme editor can't place the Join from
-  cart app block there). Paste into the cart drawer's Liquid file, with ethos-join-render.liquid
-  where the box should appear. Optional: add templates/product.ethos-collections.liquid (see that
-  file) for drawers the theme builds in JavaScript.
-
-  Points are estimated on the cart total less lines whose product is in one of the membership's
-  points-excluded collections (EKD-3187), as Ethos awards them. Cashback (store credit) is
-  estimated on the whole cart total, which needs the Ethos app embed: it loads the shared rewards
-  helpers (join-rewards.js) this script uses. The render snippet's ethos_reward_display picks
-  points, cashback or both; the box hides when nothing is left to show.
-
-  Rates (EKD-3944): a logged-in shopper's come from the store's own app proxy (proxy/auth), anyone
-  else's from /multiplier/default, which is sent only the shop domain. The shopper's email is never
-  sent anywhere. Points are earned in the store's currency, so a cart in another one is converted
-  first (EKD-3397).
-  Canonical copy: ethos-shopify-app/manual-installs/join-from-cart-drawer/.
--->
 <script>
   (function() {
-    if (customElements.get('loyalty-join')) return;
+    // Define the Web Component globally if it hasn't been defined yet
+    if (!customElements.get('loyalty-join')) {
+      class LoyaltyJoin extends HTMLElement {
+        connectedCallback() {
+          if (this.initialised) return;
+          this.initialised = true;
 
-    var MULTIPLIER_STORAGE_KEY = "ethos_multiplier_v1";
-    // Shared with the Ethos theme app blocks: the store's rewards (points-excluded collections,
-    // pointsEnabled, the entry tier's cashback rate).
-    var EXCLUDED_COLLECTIONS_STORAGE_KEY = "ethos_points_excluded_collections_v1";
-    var CACHE_TTL_MS = 60 * 60 * 1000;
-    var REQUEST_TIMEOUT_MS = 8000;
+          // Grab initial data from dataset
+          this.storeInfo = JSON.parse(this.dataset.storeInfo || '{}');
+          this.apiUrl = this.dataset.marketplaceApi;
+          this.copyMember = this.dataset.copyMember;
+          this.copyNonMember = this.dataset.copyNonMember;
+          this.cartTotal = Number(this.dataset.cartTotal || 0);
+          this.customer = this.dataset.customer ? JSON.parse(this.dataset.customer) : null;
+          this.joinIntent = this.dataset.joinIntent === 'true';
 
-    // ---- Page-level state, shared by every <loyalty-join> on the page. Drawers re-render their
-    // markup on cart changes, which creates a new element each time; listeners are installed once
-    // and reach whichever elements are connected.
-    var instances = new Set();
-    var listenersInstalled = false;
-    // Product id → its collections (numeric ids), from the snippet's data-cart-lines or the
-    // optional product view.
-    var collectionsByProduct = new Map();
-    var viewLookups = new Map();
-    var storeRewardsPromise = null;
-    var warnedNoRewardsScript = false;
-
-    // The shared rewards helpers (window.EthosJoinRewards), which the Ethos app embed loads
-    // deferred: there once the page's deferred scripts have run, null without the embed.
-    var rewardsScriptReady = new Promise(function(resolve) {
-      if (document.readyState !== 'loading') {
-        resolve();
-      } else {
-        document.addEventListener('DOMContentLoaded', function() { resolve(); }, { once: true });
-      }
-    }).then(function() {
-      return window.EthosJoinRewards || null;
-    });
-
-    // "gid://shopify/Collection/670182900078" → "670182900078"; a bare id passes through.
-    function toNumericId(id) {
-      return String(id).trim().split("/").pop();
-    }
-
-    function fetchWithTimeout(url, options) {
-      var controller = new AbortController();
-      var timeoutId = setTimeout(function() { controller.abort(); }, REQUEST_TIMEOUT_MS);
-      return fetch(url, Object.assign({}, options, { signal: controller.signal })).finally(function() {
-        clearTimeout(timeoutId);
-      });
-    }
-
-    // While a bonus points promotion with an end sets a rate, the API sends the seconds it has left
-    // and the rate is dropped then (expiresAt, a time on this clock; null otherwise).
-    function hasExpired(expiresAt) {
-      return typeof expiresAt === "number" && Date.now() >= expiresAt;
-    }
-
-    // The store's default tier: the entry tier's rates and the store's rewards, the same for every
-    // shopper. One request per page, shared with the Ethos app blocks through the window promise
-    // (same shape), and cleared on failure so a later call can retry. Read past the browser's cache
-    // (no-store), which could keep a promotion's rate after it ended.
-    function loadDefaultTierModel(apiUrl, storeDomain) {
-      var shared = window.__ethosDefaultMultiplierFetch;
-      if (shared && Date.now() - shared.fetchedAt <= CACHE_TTL_MS && !hasExpired(shared.expiresAt)) return shared;
-      var fetchedAt = Date.now();
-      var request = (async function() {
-        var response = await fetchWithTimeout(
-          apiUrl + "/api/shopify/multiplier/default?shop=" + encodeURIComponent(storeDomain || ""),
-          { cache: "no-store" }
-        );
-        if (!response.ok) throw new Error("API responded with status: " + response.status);
-        var data = await response.json();
-        if (!data || data.success === false || !data.tierModel) {
-          throw new Error("Multiplier response carried no tier model");
-        }
-        var tierModel = data.tierModel;
-        var expiresInSeconds = Number(tierModel.expiresInSeconds);
-        return {
-          multiplier: Number(tierModel.multiplier) || 1,
-          isLoyaltyMember: false,
-          excludedCollectionIds: Array.isArray(tierModel.excludedCollectionIds) ? tierModel.excludedCollectionIds : [],
-          pointsEnabled: tierModel.pointsEnabled !== false,
-          cashbackRate: tierModel.cashbackRate != null ? tierModel.cashbackRate : null,
-          fetchedAt: fetchedAt,
-          expiresAt: expiresInSeconds > 0 ? fetchedAt + expiresInSeconds * 1000 : null
-        };
-      })();
-      request.fetchedAt = fetchedAt;
-      request.then(function(result) {
-        request.expiresAt = result.expiresAt;
-      }, function() {
-        if (window.__ethosDefaultMultiplierFetch === request) window.__ethosDefaultMultiplierFetch = null;
-      });
-      window.__ethosDefaultMultiplierFetch = request;
-      return request;
-    }
-
-    // Asks who the logged-in shopper is through the store's app proxy, which Shopify signs with
-    // their customer id. Through the app embed's loyalty-auth.js when the page has it (one request
-    // shared with the app blocks), else directly, once per page view. Resolves to the auth
-    // payload; rejects with status 404 when they aren't a member.
-    var directAuthPromise = null;
-    async function requestAuthPayload() {
-      // The embed's scripts are deferred, so they may not have run yet.
-      await rewardsScriptReady;
-      if (window.LoyaltyAuth && typeof window.LoyaltyAuth.getAuthToken === "function") {
-        return window.LoyaltyAuth.getAuthToken();
-      }
-      if (!directAuthPromise) {
-        directAuthPromise = fetchWithTimeout("/apps/ethos-api/api/shopify/proxy/auth", {
-          credentials: "include",
-          headers: { Accept: "application/json" }
-        }).then(function(response) {
-          if (!response.ok) {
-            var error = new Error("Auth responded with status: " + response.status);
-            error.status = response.status;
-            throw error;
-          }
-          return response.json();
-        }).then(function(payload) {
-          if (!payload || !payload.data || !payload.data.token) throw new Error("Auth response carried no member");
-          return payload;
-        });
-      }
-      return directAuthPromise;
-    }
-
-    // A member's tier from an auth payload. multiplier is null when the payload has none.
-    function memberTierFrom(payload) {
-      var data = (payload && payload.data) || {};
-      var num = Number((data.data && data.data.multiplier) || data.multiplier || (payload && payload.multiplier));
-      var expiresInSeconds = Number(data.expiresInSeconds);
-      var shared = window.LoyaltySharedAuth;
-      var expiresAt = null;
-      if (expiresInSeconds > 0) {
-        // loyalty-auth.js knows when it received the payload; without it, it was just received.
-        expiresAt = shared && typeof shared.expiresAt === "number" ? shared.expiresAt : Date.now() + expiresInSeconds * 1000;
-      }
-      return { multiplier: Number.isFinite(num) && num > 0 ? num : null, isLoyaltyMember: true, expiresAt: expiresAt };
-    }
-
-    // An entry from before pointsEnabled was kept is a miss.
-    function readStoreRewardsFromSession() {
-      try {
-        var raw = sessionStorage.getItem(EXCLUDED_COLLECTIONS_STORAGE_KEY);
-        if (!raw) return null;
-        var entry = JSON.parse(raw);
-        if (!entry || !Array.isArray(entry.ids) || typeof entry.pointsEnabled !== "boolean") return null;
-        var updatedAt = Number(entry.updatedAt);
-        if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > CACHE_TTL_MS) return null;
-        return {
-          excludedIds: entry.ids.map(toNumericId),
-          pointsEnabled: entry.pointsEnabled,
-          cashbackRate: entry.cashbackRate == null ? null : entry.cashbackRate
-        };
-      } catch (error) {
-        return null;
-      }
-    }
-
-    // Keeps the default tier's store rewards for the tab session (the API omits
-    // the excluded list when nothing is excluded; pointsEnabled is on unless it says otherwise;
-    // cashbackRate is the entry tier's, null when store credit is off). updatedAt is when it was
-    // fetched.
-    function rememberStoreRewards(tierModel, fetchedAt) {
-      var list = tierModel && Array.isArray(tierModel.excludedCollectionIds) ? tierModel.excludedCollectionIds : [];
-      var rewards = {
-        excludedIds: list.map(toNumericId),
-        pointsEnabled: !(tierModel && tierModel.pointsEnabled === false),
-        cashbackRate: tierModel && tierModel.cashbackRate != null ? tierModel.cashbackRate : null
-      };
-      try {
-        sessionStorage.setItem(EXCLUDED_COLLECTIONS_STORAGE_KEY, JSON.stringify({
-          ids: rewards.excludedIds,
-          pointsEnabled: rewards.pointsEnabled,
-          cashbackRate: rewards.cashbackRate,
-          updatedAt: fetchedAt || Date.now()
-        }));
-      } catch (error) {}
-      return rewards;
-    }
-
-    // The store's rewards (store-level, the same for every shopper): { excludedIds, pointsEnabled,
-    // cashbackRate }. Once per page view, failures included, so an outage isn't retried on every
-    // cart change.
-    function getStoreRewards(apiUrl, storeDomain) {
-      if (!storeRewardsPromise) {
-        storeRewardsPromise = (async function() {
-          var fromSession = readStoreRewardsFromSession();
-          if (fromSession) return fromSession;
-          var tierModel = await loadDefaultTierModel(apiUrl, storeDomain);
-          return rememberStoreRewards(tierModel, tierModel.fetchedAt);
-        })();
-        storeRewardsPromise.catch(function(error) {
-          console.warn("Ethos join: couldn't load the store's rewards:", error && error.message);
-        });
-      }
-      return storeRewardsPromise;
-    }
-
-    function parseLines(json) {
-      try {
-        var lines = JSON.parse(json || "[]");
-        return Array.isArray(lines) ? lines : [];
-      } catch (error) {
-        return [];
-      }
-    }
-
-    function rememberLines(lines) {
-      lines.forEach(function(line) {
-        if (line && line.product_id != null && Array.isArray(line.collection_ids)) {
-          collectionsByProduct.set(String(line.product_id), line.collection_ids.map(toNumericId));
-        }
-      });
-    }
-
-    // A product that joined the cart after this snippet rendered (drawers built in JavaScript
-    // don't re-render it) is looked up through the optional product template
-    // product.<view>.liquid, which prints the product's collection ids. Once per product.
-    function lookupViaView(view, lines) {
-      var root = (window.Shopify && window.Shopify.routes && window.Shopify.routes.root) || "/";
-      return Promise.all(lines.map(function(line) {
-        var key = String(line.product_id);
-        if (!viewLookups.has(key)) {
-          var url = root + "products/" + encodeURIComponent(line.handle) + "?view=" + encodeURIComponent(view);
-          viewLookups.set(key, fetchWithTimeout(url, { headers: { Accept: "application/json" } })
-            .then(function(response) {
-              if (!response.ok) throw new Error("status " + response.status);
-              return response.text();
-            })
-            .then(function(text) {
-              var ids = JSON.parse(text);
-              if (!Array.isArray(ids)) throw new Error("not a list");
-              collectionsByProduct.set(key, ids.map(toNumericId));
-            })
-            .catch(function(error) {
-              console.warn("Ethos join: couldn't look up collections for product " + key + ":", error && error.message);
-            }));
-        }
-        return viewLookups.get(key);
-      }));
-    }
-
-    // Points are earned on the cart total less the lines whose product is in a points-excluded
-    // collection. A line whose collections (or the excluded list) can't be resolved counts as
-    // excluded, so the estimate can understate but never promises points a line won't earn.
-    // noPoints when excluded lines leave nothing to earn on. Amounts in cents; excludedIds is
-    // null when the list couldn't be loaded.
-    function estimateEligible(totalCents, lines, excludedIds) {
-      if (excludedIds && excludedIds.length === 0) {
-        return { eligibleCents: totalCents, noPoints: false };
-      }
-      var excluded = new Set(excludedIds || []);
-      var excludedCents = 0;
-      var hasExcludedLines = false;
-      lines.forEach(function(line) {
-        var ids = collectionsByProduct.get(String(line.product_id));
-        var isExcluded = !ids || (excludedIds ? ids.some(function(id) { return excluded.has(id); }) : ids.length > 0);
-        if (isExcluded) {
-          hasExcludedLines = true;
-          excludedCents += Math.round(Number(line.final_line_price) || 0);
-        }
-      });
-      var eligibleCents = Math.max(totalCents - excludedCents, 0);
-      return { eligibleCents: eligibleCents, noPoints: hasExcludedLines && eligibleCents <= 0 };
-    }
-
-    function forEachInstance(callback) {
-      instances.forEach(function(element) {
-        try {
-          callback(element);
-        } catch (error) {
-          console.error("Ethos join:", error);
-        }
-      });
-    }
-
-    function installGlobalListeners() {
-      if (listenersInstalled) return;
-      listenersInstalled = true;
-
-      var updateDebounceTimer = null;
-      var refreshAll = function() {
-        forEachInstance(function(element) { element.handleCartChange(); });
-      };
-      var debouncedCartUpdate = function() {
-        clearTimeout(updateDebounceTimer);
-        updateDebounceTimer = setTimeout(refreshAll, 300);
-      };
-
-      document.addEventListener('shopify:section:load', refreshAll);
-      ['cart:updated', 'cart:changed', 'cart:change', 'drawer:updated', 'drawer:changed', 'variant:change', 'quantity:change'].forEach(function(name) {
-        document.addEventListener(name, debouncedCartUpdate);
-      });
-      ['drawer:open', 'drawer:opened', 'cart:open', 'cart:opened'].forEach(function(name) {
-        document.addEventListener(name, function() {
-          forEachInstance(function(element) { element.handleDrawerOpen(); });
-        });
-      });
-
-      var onAuthOrPointsChange = function() {
-        forEachInstance(function(element) { element.loyaltyState.multiplierData = null; });
-        try { sessionStorage.removeItem(MULTIPLIER_STORAGE_KEY); } catch (error) {}
-        debouncedCartUpdate();
-      };
-      window.addEventListener('loyalty:auth', onAuthOrPointsChange);
-      window.addEventListener('loyalty:points-updated', onAuthOrPointsChange);
-
-      var originalFetch = window.fetch;
-      window.fetch = function(resource) {
-        var result = originalFetch.apply(this, arguments);
-        var url = typeof resource === 'string' ? resource : (resource && (resource.url || resource.href)) || '';
-
-        if (url.includes('/cart/add') || url.includes('/cart/update') || url.includes('/cart/change') || url.includes('/cart/clear')) {
-          var ownAttributeUpdate = false;
-          forEachInstance(function(element) {
-            if (element.loyaltyState.isUpdatingAttribute) ownAttributeUpdate = true;
-          });
-          if (!(ownAttributeUpdate && url.includes('/cart/update'))) {
-            var refreshLater = function() { setTimeout(refreshAll, 800); };
-            result.then(refreshLater, refreshLater);
-          }
-        }
-
-        return result;
-      };
-    }
-
-    class LoyaltyJoin extends HTMLElement {
-      connectedCallback() {
-        instances.add(this);
-        installGlobalListeners();
-        if (this.initialised) return;
-        this.initialised = true;
-
-        this.storeInfo = JSON.parse(this.dataset.storeInfo || '{}');
-        this.apiUrl = this.dataset.marketplaceApi;
-        this.copyMember = this.dataset.copyMember;
-        this.copyNonMember = this.dataset.copyNonMember;
-        this.cartTotalCents = Math.round(Number(this.dataset.cartTotal || 0) * 100);
-        this.customer = this.dataset.customer ? JSON.parse(this.dataset.customer) : null;
-        this.joinIntent = this.dataset.joinIntent === 'true';
-        this.collectionsView = this.dataset.collectionsView || '';
-        // A render snippet from before the exclusion check has no data-cart-lines: without it
-        // every product would be unknown, so skip the check and estimate on the full total.
-        this.checksExclusions = this.dataset.cartLines !== undefined;
-        if (!this.checksExclusions) {
-          console.warn("Ethos join: data-cart-lines is missing — update the render snippet so points-excluded collections are honoured.");
-        }
-        this.initialLines = parseLines(this.dataset.cartLines);
-        rememberLines(this.initialLines);
-
-        // Liquid marks a cart that might be all excluded: keep the box invisible until the check
-        // settles, so it never flashes an earn promise before hiding.
-        if (this.dataset.pending === 'true') {
-          this.style.visibility = 'hidden';
-        }
-
-        this.loyaltyState = {
-          multiplierData: null,
-          isUserMember: false,
-          isInitialized: false,
-          isUpdatingAttribute: false,
-          estimateSeq: 0,
-          paintedSeq: 0,
-          pendingEstimates: new Set()
-        };
-
-        this.innerHTML = `
-          <div class="loyalty-join-cart loyalty-join-block" role="region" aria-labelledby="loyalty_copy">
-            <input
-              id="loyalty_checkbox"
-              type="checkbox"
-              name="attributes[loyalty_join_intent]"
-              value="true"
-              tabindex="0"
-              aria-label="Join rewards program and earn points for this order"
-              aria-describedby="loyalty_copy"
-              ${this.joinIntent ? 'checked' : ''}>
-            <div class="loyalty-content">
-              <span id="loyalty_copy" class="loyalty-copy skeleton-loading" aria-live="polite" aria-atomic="true">
-                <span class="loyalty-earn">Earn</span>
-                <span class="loyalty-pill">00</span>
-                <span class="loyalty-program">for this order by joining our rewards program!</span>
-              </span>
-            </div>
-          </div>`;
-
-        this.initializeLoyalty();
-      }
-
-      disconnectedCallback() {
-        instances.delete(this);
-      }
-
-      // Who a session entry belongs to. Never leaves the browser; the Ethos app blocks key the
-      // entries they share with this script the same way.
-      customerId() {
-        return (this.customer && (this.customer.email || String(this.customer.id || ""))) || "anon";
-      }
-
-      readMultiplierFromSession() {
-        try {
-          const raw = sessionStorage.getItem(MULTIPLIER_STORAGE_KEY);
-          if (!raw) return null;
-          const entry = JSON.parse(raw);
-          const num = Number(entry && entry.multiplier);
-          if (!Number.isFinite(num) || num <= 0) return null;
-          if (!entry || entry.customerId !== this.customerId()) return null;
-          const updatedAt = Number(entry.updatedAt);
-          if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > CACHE_TTL_MS) return null;
-          if (hasExpired(entry.expiresAt)) return null;
-          return {
-            tierModel: { multiplier: num, isLoyaltyMember: !!entry.isLoyaltyMember, expiresAt: entry.expiresAt ?? null },
-            success: true
+          // Initialize state
+          this.loyaltyState = {
+            multiplierData: null,
+            isUserMember: false,
+            isInitialized: false,
+            isUpdating: false,
+            isUpdatingAttribute: false,
+            lastCartTotal: this.cartTotal,
+            updateTimeout: null
           };
-        } catch (error) {
-          return null;
-        }
-      }
 
-      writeMultiplierToSession(tierModel) {
-        try {
-          sessionStorage.setItem(MULTIPLIER_STORAGE_KEY, JSON.stringify({
-            multiplier: tierModel.multiplier,
-            isLoyaltyMember: !!tierModel.isLoyaltyMember,
-            customerId: this.customerId(),
-            updatedAt: tierModel.fetchedAt || Date.now(),
-            expiresAt: tierModel.expiresAt ?? null
-          }));
-        } catch (error) {}
-      }
+          // Render the component HTML
+          this.innerHTML = `
+            <div class="loyalty-join loyalty-join-block" role="region" aria-labelledby="loyalty_copy">
+              <input
+                id="loyalty_checkbox"
+                type="checkbox"
+                name="attributes[loyalty_join_intent]"
+                value="true"
+                tabindex="0"
+                aria-label="{{ 'loulou.rewards_aria' | t | escape }}"
+                aria-describedby="loyalty_copy"
+                ${this.joinIntent ? 'checked' : ''}>
+              <div class="loyalty-content">
+                <span id="loyalty_copy" class="loyalty-copy skeleton-loading" aria-live="polite" aria-atomic="true">
+                  <span class="loyalty-earn">Earn</span>
+                  <span class="loyalty-pill">00 pts</span>
+                  <span class="loyalty-program">for this order by joining our rewards program!</span>
+                </span>
+              </div>
+            </div>`;
 
-      readMultiplierFromAuth() {
-        try {
-          const payload = window.LoyaltyAuth && typeof window.LoyaltyAuth.readCache === "function"
-            ? window.LoyaltyAuth.readCache(Date.now())
-            : null;
-          if (!payload) return null;
-          const tierModel = memberTierFrom(payload);
-          return tierModel.multiplier === null ? null : { tierModel, success: true };
-        } catch (error) {
-          return null;
-        }
-      }
-
-      async getTierMultiplier() {
-        const fromSession = this.readMultiplierFromSession();
-        if (fromSession) return fromSession;
-
-        const fromAuth = this.readMultiplierFromAuth();
-        if (fromAuth) {
-          this.writeMultiplierToSession(fromAuth.tierModel);
-          return fromAuth;
+          this.bootstrap();
         }
 
-        // A member's own rate. member stays null for a guest or a non-member (404); any other
-        // failure shows the store's default rate without keeping it, so a member isn't stuck
-        // with it for the session.
-        let member = null;
-        let authFailed = false;
-        if (this.customer) {
+        async getTierMultiplier() {
           try {
-            member = memberTierFrom(await requestAuthPayload());
-            if (member.multiplier !== null) {
-              this.writeMultiplierToSession(member);
-              return { tierModel: member, success: true };
+            const payload = {
+              storeDomain: this.storeInfo.permanent_domain,
+              email: this.customer ? this.customer.email : ""
+            };
+            
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 8000);
+            
+            const response = await fetch(`${this.apiUrl}/api/shopify/multiplier`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+              signal: controller.signal
+            });
+            
+            clearTimeout(timeoutId);
+            
+            if (!response.ok) {
+              throw new Error(`API responded with status: ${response.status}`);
             }
+            
+            const data = await response.json();
+            return data.success ? data : { tierModel: { multiplier: 1, isLoyaltyMember: false }, success: false };
           } catch (error) {
-            authFailed = !error || error.status !== 404;
+            console.warn("Loyalty API error:", error.message);
+            return { tierModel: { multiplier: 1, isLoyaltyMember: false }, success: false };
           }
         }
 
-        try {
-          const tierModel = await loadDefaultTierModel(this.apiUrl, this.storeInfo.permanent_domain);
-          if (member) {
-            return { tierModel: { multiplier: tierModel.multiplier, isLoyaltyMember: true, expiresAt: tierModel.expiresAt }, success: true };
-          }
-          if (!authFailed) this.writeMultiplierToSession(tierModel);
-          return { tierModel, success: true };
-        } catch (error) {
-          console.warn("Loyalty API error:", error.message);
-          return { tierModel: { multiplier: 1, isLoyaltyMember: !!member }, success: false };
-        }
-      }
-
-      // Cart prices are in the shopper's currency, but points are earned on the order's total in
-      // the store's currency, which Shopify converts at Shopify.currency.rate (1 in the store's
-      // own currency). Cashback stays in the shopper's currency.
-      calculatePoints(total, multiplier) {
-        const rate = Number(window.Shopify && window.Shopify.currency && window.Shopify.currency.rate);
-        return Math.round((rate > 0 ? total / rate : total) * multiplier);
-      }
-
-      formatCopyWithPoints(copyText, points) {
-        const pillHTML = `<span class="loyalty-pill">${points}</span>`;
-        return copyText.replace(/\[AMOUNT\]/g, pillHTML);
-      }
-
-      async updateCartAttribute(checked) {
-        try {
-          const formData = new FormData();
-          formData.append("attributes[loyalty_join_intent]", checked ? "true" : "");
-
-          this.loyaltyState.isUpdatingAttribute = true;
-
-          const response = await fetch("/cart/update.js", {
-            method: "POST",
-            body: formData,
-            headers: { Accept: "application/json" }
-          });
-
-          if (!response.ok) throw new Error("Failed to update cart attributes");
-
-          const cart = await response.json();
-          this.updateCheckboxState(cart.attributes.loyalty_join_intent === "true");
-
-          setTimeout(() => {
-            this.loyaltyState.isUpdatingAttribute = false;
-          }, 1000);
-
-        } catch (error) {
-          console.error("Cart attribute update failed:", error);
-          this.loyaltyState.isUpdatingAttribute = false;
-        }
-      }
-
-      updateCheckboxState(checked) {
-        const checkbox = this.querySelector('#loyalty_checkbox');
-        const loyaltyJoinEl = this.querySelector('.loyalty-join-cart');
-
-        if (checkbox && loyaltyJoinEl && !this.loyaltyState.isUserMember) {
-          checkbox.checked = checked;
-          loyaltyJoinEl.classList.toggle("checked-state", checked);
-        }
-      }
-
-      // The shopper's cashback rate: a member's own tier's (from the tiers endpoint), anyone
-      // else's the store's entry rate. null when cashback isn't shown or can't be resolved.
-      async resolveCashbackRate(rewards, isMember, store) {
-        if (!rewards || !rewards.resolveRewardDisplay(this.dataset.rewardDisplay).cashback) return null;
-        if (isMember) return rewards.getMemberCashbackRate();
-        return rewards.positiveRate(store && store.cashbackRate);
-      }
-
-      // The message's HTML, or null when nothing is left to show (the box then hides). points is
-      // null when none are due; cashback is estimated on the whole cart total, as Ethos pays it
-      // (points exclusions don't apply). Without the shared rewards helpers only points are named.
-      buildRewardsMessage(copyText, points, totalCents, cashbackRate, rewards) {
-        if (!rewards) {
-          return points === null || this.dataset.rewardDisplay === 'cashback'
-            ? null
-            : this.formatCopyWithPoints(copyText, points);
-        }
-        const settings = rewards.readSettings(this);
-        const cashback = settings.display.cashback && cashbackRate !== null
-          ? rewards.formatCashback(totalCents, cashbackRate, settings)
-          : null;
-        return rewards.buildMessage(copyText, "AMOUNT", settings.display.points ? points : null, cashback, settings);
-      }
-
-      // Shows or hides the box; hidden when there's nothing left to show.
-      applyVisibility(hidden) {
-        this.style.display = hidden ? 'none' : '';
-        this.style.visibility = '';
-      }
-
-      // Each update takes a number. Resolving one can wait on the network, so updates can finish
-      // out of order: one paints unless a newer one already has (an older cart never repaints
-      // over a newer one, but still lands if every newer update fails), and the loading state
-      // ends once none is still in flight.
-      async updateLoyaltyDisplay(totalCents, lines) {
-        const copyEl = this.querySelector('#loyalty_copy');
-        if (!copyEl) {
-          console.warn("Loyalty copy element not found");
-          return;
+        calculatePoints(total, multiplier) {
+          return Math.round(total * multiplier);
         }
 
-        const state = this.loyaltyState;
-        const seq = ++state.estimateSeq;
-        state.pendingEstimates.add(seq);
-        if (!copyEl.classList.contains('skeleton-loading')) {
-          copyEl.classList.add('points-loading');
+        formatCopyWithPoints(copyText, points) {
+          const pillHTML = `<span class="loyalty-pill">${points}</span>`;
+          return copyText.replace(/\[AMOUNT\]/g, pillHTML);
         }
 
-        try {
-          if (!state.multiplierData || hasExpired(state.multiplierData.tierModel?.expiresAt)) {
-            state.multiplierData = await this.getTierMultiplier();
-          }
-          const isMember = state.multiplierData?.tierModel?.isLoyaltyMember || false;
-
-          // A failed lookup (logged once by getStoreRewards) leaves points on, names no cashback,
-          // and counts every line in a collection as excluded.
-          let store = null;
+        async updateCartAttribute(checked) {
           try {
-            store = await getStoreRewards(this.apiUrl, this.storeInfo.permanent_domain);
-          } catch (error) {}
-          let excludedIds = [];
-          if (this.checksExclusions) {
-            excludedIds = store ? store.excludedIds : null;
+            const formData = new FormData();
+            formData.append("attributes[loyalty_join_intent]", checked ? "true" : "");
+            
+            this.loyaltyState.isUpdatingAttribute = true;
+            
+            const response = await fetch("/cart/update.js", {
+              method: "POST",
+              body: formData,
+              headers: { Accept: "application/json" }
+            });
+            
+            if (!response.ok) throw new Error("Failed to update cart attributes");
+            
+            const cart = await response.json();
+            this.updateCheckboxState(cart.attributes.loyalty_join_intent === "true");
+            
+            // Reset flag after a delay to allow other updates
+            setTimeout(() => {
+              this.loyaltyState.isUpdatingAttribute = false;
+            }, 1000);
+            
+          } catch (error) {
+            console.error("Cart attribute update failed:", error);
+            this.loyaltyState.isUpdatingAttribute = false;
           }
+        }
 
-          if (excludedIds && excludedIds.length > 0 && this.collectionsView) {
-            const unknown = lines.filter((line) => line.handle && !collectionsByProduct.has(String(line.product_id)));
-            if (unknown.length > 0) {
-              await lookupViaView(this.collectionsView, unknown);
-            }
-          }
-
-          const rewards = await rewardsScriptReady;
-          if (!rewards && !warnedNoRewardsScript && this.dataset.rewardDisplay && this.dataset.rewardDisplay !== 'points') {
-            warnedNoRewardsScript = true;
-            console.warn("Ethos join: cashback needs the Ethos app embed (it loads the shared rewards helpers) — showing points only.");
-          }
-          const cashbackRate = await this.resolveCashbackRate(rewards, isMember, store);
-
-          if (seq < state.paintedSeq) return;
-          state.paintedSeq = seq;
-
-          const estimate = estimateEligible(totalCents, lines, excludedIds);
-          const multiplier = state.multiplierData?.tierModel?.multiplier || 1;
-          const pointsDue = !(store && store.pointsEnabled === false) && !estimate.noPoints;
-          const points = pointsDue ? this.calculatePoints(estimate.eligibleCents / 100, multiplier) : null;
-          state.isUserMember = isMember;
-
-          const copyText = state.isUserMember ? this.copyMember : this.copyNonMember;
-          const html = this.buildRewardsMessage(copyText, points, totalCents, cashbackRate, rewards);
-          this.applyVisibility(html === null);
-          if (html === null) return;
-          copyEl.innerHTML = html;
-
+        updateCheckboxState(checked) {
           const checkbox = this.querySelector('#loyalty_checkbox');
           const loyaltyJoinEl = this.querySelector('.loyalty-join');
-
-          if (state.isUserMember && checkbox) {
-            checkbox.style.display = "none";
-            loyaltyJoinEl?.classList.add("member-state");
+          
+          if (checkbox && loyaltyJoinEl && !this.loyaltyState.isUserMember) {
+            checkbox.checked = checked;
+            loyaltyJoinEl.classList.toggle("checked-state", checked);
           }
+        }
 
-        } catch (error) {
-          console.error("Error updating loyalty display:", error);
-          // Without a checked estimate there's nothing safe to promise.
-          if (seq >= state.paintedSeq) {
-            state.paintedSeq = seq;
-            this.applyVisibility(true);
-          }
-        } finally {
-          state.pendingEstimates.delete(seq);
-          if (state.pendingEstimates.size === 0) {
+        resetLoadingState() {
+          const copyEl = this.querySelector('#loyalty_copy');
+          if (copyEl) {
             copyEl.classList.remove('skeleton-loading', 'points-loading');
           }
-        }
-      }
-
-      async handleCartChange() {
-        if (this.loyaltyState.isUpdatingAttribute) {
-          return;
+          this.loyaltyState.isUpdating = false;
         }
 
-        try {
-          const response = await fetch('/cart.js');
-          if (!response.ok) throw new Error("Failed to fetch cart");
-
-          const cartData = await response.json();
-
-          if (!this.loyaltyState.isUpdatingAttribute) {
-            this.updateCheckboxState(cartData.attributes.loyalty_join_intent === "true");
+        async updateLoyaltyDisplay(cartTotal) {
+          const copyEl = this.querySelector('#loyalty_copy');
+          if (!copyEl) {
+            console.warn("Loyalty copy element not found");
+            return;
           }
 
-          const lines = (cartData.items || []).map((item) => ({
-            product_id: item.product_id,
-            handle: item.handle,
-            final_line_price: item.final_line_price
-          }));
-          await this.updateLoyaltyDisplay(Math.round(Number(cartData.total_price) || 0), lines);
-
-        } catch (error) {
-          console.error('Cart update error:', error);
-        }
-      }
-
-      handleDrawerOpen() {
-        setTimeout(() => {
-          if (!this.loyaltyState.isInitialized) {
-            this.initializeLoyalty();
+          if (this.loyaltyState.updateTimeout) {
+            clearTimeout(this.loyaltyState.updateTimeout);
           }
-          this.setupCheckboxListener();
-        }, 150);
-      }
 
-      setupCheckboxListener() {
-        const checkbox = this.querySelector('#loyalty_checkbox');
-        if (checkbox && !this.loyaltyState.isUserMember && !checkbox.dataset.loyaltyListenerAttached) {
-          checkbox.addEventListener("change", (e) => {
-            e.preventDefault();
-            this.updateCartAttribute(e.target.checked);
-          });
-          checkbox.dataset.loyaltyListenerAttached = "true";
-        }
-      }
+          if (this.loyaltyState.isUpdating) {
+            return;
+          }
 
-      async initializeLoyalty() {
-        const copyEl = this.querySelector('#loyalty_copy');
+          this.loyaltyState.isUpdating = true;
 
-        if (!copyEl) {
-          console.warn("Loyalty copy element not found during initialization");
-          return;
-        }
-
-        if (!this.loyaltyState.isInitialized) {
-          this.loyaltyState.isInitialized = true;
-          copyEl.classList.add('skeleton-loading');
+          this.loyaltyState.updateTimeout = setTimeout(() => {
+            console.warn("Update timeout reached, resetting state");
+            this.resetLoadingState();
+          }, 10000);
 
           try {
-            await this.updateLoyaltyDisplay(this.cartTotalCents, this.initialLines);
+            // Only fetch new multiplier if cart total changed significantly or not cached
+            const cartTotalChange = Math.abs(cartTotal - this.loyaltyState.lastCartTotal);
+            if (!this.loyaltyState.multiplierData || cartTotalChange > 1.0) {
+              copyEl.classList.add('points-loading');
+              this.loyaltyState.multiplierData = await this.getTierMultiplier();
+              this.loyaltyState.lastCartTotal = cartTotal;
+            }
 
-            const cartResponse = await fetch('/cart.js');
-            if (cartResponse.ok) {
-              const cartData = await cartResponse.json();
-              this.updateCheckboxState(cartData.attributes.loyalty_join_intent === "true");
+            const multiplier = this.loyaltyState.multiplierData?.tierModel?.multiplier || 1;
+            const points = this.calculatePoints(cartTotal, multiplier);
+            this.loyaltyState.isUserMember = this.loyaltyState.multiplierData?.tierModel?.isLoyaltyMember || false;
+
+            const copyText = this.loyaltyState.isUserMember ? this.copyMember : this.copyNonMember;
+            copyEl.innerHTML = this.formatCopyWithPoints(copyText, points);
+            copyEl.classList.remove('skeleton-loading', 'points-loading');
+
+            const checkbox = this.querySelector('#loyalty_checkbox');
+            const loyaltyJoinEl = this.querySelector('.loyalty-join');
+            
+            if (this.loyaltyState.isUserMember && checkbox) {
+              checkbox.style.display = "none";
+              loyaltyJoinEl?.classList.add("member-state");
             }
 
           } catch (error) {
-            console.error("Loyalty initialization error:", error);
+            console.error("Error updating loyalty display:", error);
+            const fallbackText = this.loyaltyState.isUserMember ? this.copyMember : this.copyNonMember;
+            const fallbackPoints = Math.round(cartTotal);
+            copyEl.innerHTML = this.formatCopyWithPoints(fallbackText, fallbackPoints);
+            copyEl.classList.remove('skeleton-loading', 'points-loading');
+          } finally {
+            if (this.loyaltyState.updateTimeout) {
+              clearTimeout(this.loyaltyState.updateTimeout);
+              this.loyaltyState.updateTimeout = null;
+            }
+            this.loyaltyState.isUpdating = false;
           }
         }
 
-        this.setupCheckboxListener();
-      }
-    }
+        async handleCartChange() {
+          if (this.loyaltyState.isUpdatingAttribute) {
+            return;
+          }
+          
+          try {
+            const response = await fetch('/cart.js');
+            if (!response.ok) throw new Error("Failed to fetch cart");
+            
+            const cartData = await response.json();
+            const cartTotal = cartData.total_price / 100.0;
+            
+            if (!this.loyaltyState.isUpdatingAttribute) {
+              this.updateCheckboxState(cartData.attributes.loyalty_join_intent === "true");
+            }
+            
+            await this.updateLoyaltyDisplay(cartTotal);
+            
+          } catch (error) {
+            console.error('Cart update error:', error);
+            this.resetLoadingState();
+          }
+        }
 
-    customElements.define('loyalty-join', LoyaltyJoin);
+        handleDrawerOpen() {
+          // Re-initialize when drawer opens to ensure component is ready
+          setTimeout(() => {
+            if (!this.loyaltyState.isInitialized) {
+              this.initializeLoyalty();
+            }
+            this.setupCheckboxListener();
+          }, 150);
+        }
+
+        setupCheckboxListener() {
+          const checkbox = this.querySelector('#loyalty_checkbox');
+          if (checkbox && !this.loyaltyState.isUserMember && !checkbox.dataset.loyaltyListenerAttached) {
+            checkbox.addEventListener("change", (e) => {
+              e.preventDefault();
+              this.updateCartAttribute(e.target.checked);
+            });
+            checkbox.dataset.loyaltyListenerAttached = "true";
+          }
+        }
+
+        async initializeLoyalty() {
+          const copyEl = this.querySelector('#loyalty_copy');
+          
+          if (!copyEl) {
+            console.warn("Loyalty copy element not found during initialization");
+            return;
+          }
+
+          // Only do the heavy initialization once
+          if (!this.loyaltyState.isInitialized) {
+            this.loyaltyState.isInitialized = true;
+            copyEl.classList.add('skeleton-loading');
+
+            try {
+              await this.updateLoyaltyDisplay(this.cartTotal);
+              
+              const cartResponse = await fetch('/cart.js');
+              if (cartResponse.ok) {
+                const cartData = await cartResponse.json();
+                this.updateCheckboxState(cartData.attributes.loyalty_join_intent === "true");
+              }
+
+            } catch (error) {
+              console.error("Loyalty initialization error:", error);
+              this.resetLoadingState();
+            }
+          }
+
+          // Always ensure checkbox listener is attached
+          this.setupCheckboxListener();
+        }
+
+        bootstrap() {
+          this.initializeLoyalty();
+
+          // Debounced cart update handler
+          let updateDebounceTimer = null;
+          const debouncedCartUpdate = () => {
+            if (updateDebounceTimer) {
+              clearTimeout(updateDebounceTimer);
+            }
+            updateDebounceTimer = setTimeout(() => {
+              this.handleCartChange();
+            }, 300);
+          };
+
+          // Listen to global events
+          document.addEventListener('shopify:section:load', () => this.handleCartChange());
+          document.addEventListener('cart:updated', () => debouncedCartUpdate());
+          document.addEventListener('cart:changed', () => debouncedCartUpdate());
+          document.addEventListener('cart:change', () => debouncedCartUpdate());
+          document.addEventListener('drawer:updated', () => debouncedCartUpdate());
+          document.addEventListener('drawer:changed', () => debouncedCartUpdate());
+          document.addEventListener('drawer:open', () => this.handleDrawerOpen());
+          document.addEventListener('drawer:opened', () => this.handleDrawerOpen());
+          document.addEventListener('cart:open', () => this.handleDrawerOpen());
+          document.addEventListener('cart:opened', () => this.handleDrawerOpen());
+          document.addEventListener('variant:change', () => debouncedCartUpdate());
+          document.addEventListener('quantity:change', () => debouncedCartUpdate());
+
+          // Intercept fetch requests for cart updates
+          const originalFetch = window.fetch;
+          const self = this;
+          window.fetch = function(...args) {
+            const [url, options] = args;
+            const result = originalFetch.apply(this, arguments);
+            
+            if (typeof url === 'string' && 
+                (url.includes('/cart/add') || 
+                 url.includes('/cart/update') || 
+                 url.includes('/cart/change') ||
+                 url.includes('/cart/clear'))) {
+              
+              // Avoid infinite loops when updating cart attributes
+              if (self.loyaltyState && self.loyaltyState.isUpdatingAttribute && url.includes('/cart/update')) {
+                return result;
+              }
+              
+              result.then(() => {
+                setTimeout(() => self.handleCartChange(), 800);
+              }).catch(() => {
+                setTimeout(() => self.handleCartChange(), 800);
+              });
+            }
+            
+            return result;
+          };
+        }
+      }
+
+      customElements.define('loyalty-join', LoyaltyJoin);
+    }
   })();
-</script>
-<!-- end of ethos join from cart script -->
+  </script>
   
 {%- capture announcement -%}
   {% if section.settings.show_announcement %}
@@ -972,313 +561,267 @@
 
 
 <!-- Add join from checkout ethos extension -->
-{%- comment -%}
-  Rewards to show — set ethos_reward_display to:
-    'both'      points and cashback (e.g. "Earn 760 points and $38.00 cashback for this order…")
-    'points'    points only
-    'cashback'  cashback only
-  It only filters what the membership offers: points need points turned on, cashback needs a
-  cashback rate, and the box hides when nothing is left. Cashback needs the Ethos app embed
-  (Theme settings → App embeds); without it the box shows points only.
-  The labels follow each figure; the connector goes between the two.
-{%- endcomment -%}
-{%- assign ethos_reward_display = 'both' -%}
-{%- assign ethos_points_label = 'points' -%}
-{%- assign ethos_cashback_label = 'cashback' -%}
-{%- assign ethos_reward_connector = 'and' -%}
-<style>
-{% assign label_col = block.settings.label_text_color | default: '#4D4D4D' %}
-{% assign pill_text_col = '#ffffff' | default: '#1673B0' %}
-{% assign pill_bg_col = '#6a8b95' | default: '#F0F5FF' %}
-{% assign bg_col = '#f4d8ca' | default: 'transparent' %}
-{% assign scale_percent = block.settings.component_scale | default: 100 %}
-{% assign scale = scale_percent | divided_by: 100.0 %}
-{% assign user_font_size = block.settings.font_size | default: 12 %}
-{% assign user_line_height = block.settings.line_height | default: 1.3 %}
-{% assign text_font_weight = block.settings.text_font_weight | default: 500 %}
-{% assign pill_font_weight = block.settings.pill_font_weight | default: 600 %}
-{% assign text_align = block.settings.text_alignment | default: 'left' %}
-
-{% comment %} Base sizes (at 100% scale) {% endcomment %}
-{% assign base_min_height = 32 %}
-{% assign base_padding_v = 8 %}
-{% assign base_padding_h = 12 %}
-{% assign base_checkbox_size = 13 %}
-{% assign base_pill_height = 16 %}
-{% assign base_gap = 0 %}
-
-{% comment %} Scaled sizes {% endcomment %}
-{% assign font_size = user_font_size | times: scale | round %}
-{% assign min_height = base_min_height | times: scale | round %}
-{% assign padding_v = base_padding_v | times: scale | round %}
-{% assign padding_h = base_padding_h | times: scale | round %}
-{% assign checkbox_size = base_checkbox_size | times: scale | round %}
-{% assign pill_height = base_pill_height | times: scale | round %}
-{% assign gap = base_gap | times: scale | round %}
-
-{% comment %} Checkbox checkmark scaling {% endcomment %}
-{% assign checkmark_width = 6 | times: scale | round %}
-{% assign checkmark_height = 3 | times: scale | round %}
-{% assign checkmark_left = 3 | times: scale | round %}
-{% assign checkmark_top = 4 | times: scale | round %}
-
-{% assign mobile_font_size = font_size | minus: 1 %}
-
-.loyalty-join, .loyalty-join-cart {
-  display: flex;
-  flex-direction: row;
-  align-items: flex-start;
-  gap: {{ gap }}px;
-  width: 100%;
-  min-height: {{ min_height }}px;
-  background: {{ bg_col }};
-  position: relative;
-  box-sizing: border-box;
-  margin: 8px 0 4px 0;
-  padding: {{ padding_v }}px {{ padding_h }}px;
-  border-radius: 9px;
-  overflow: hidden;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
-  text-align: {{ text_align }};
-  {% if text_align == 'center' %}
-  justify-content: center;
-  {% elsif text_align == 'right' %}
-  justify-content: flex-end;
-  {% endif %}
-}
-
-#loyalty_checkbox {
-  width: {{ checkbox_size }}px;
-  height: {{ checkbox_size }}px;
-  flex: 0 0 {{ checkbox_size }}px;
-  order: 0;
-  cursor: pointer;
-  appearance: none;
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  box-sizing: border-box;
-  background: #FFFFFF;
-  border: 1px solid #008844;
-  box-shadow: 0px 1px 2px rgba(17, 24, 39, 0.05);
-  border-radius: 3px;
-  position: relative;
-  margin: 1px 6px 0 0;
-  transition: all 0.2s ease;
-}
-
-#loyalty_checkbox:focus {
-  outline: 2px solid #008844;
-  outline-offset: 2px;
-  border-color: #008844;
-}
-
-#loyalty_checkbox:hover {
-  border-color: #008844;
-  box-shadow: 0px 2px 4px rgba(17, 24, 39, 0.1);
-}
-
-#loyalty_checkbox:checked {
-  background: #008844;
-  border: none;
-  border-radius: 3px;
-}
-
-#loyalty_checkbox:checked::after {
-  content: "";
-  position: absolute;
-  border: 1px solid #FFFFFF;
-  width: {{ checkmark_width }}px;
-  height: {{ checkmark_height }}px;
-  border-top: 0;
-  border-right: 0;
-  transform: rotate(-45deg);
-  left: {{ checkmark_left }}px;
-  top: {{ checkmark_top }}px;
-}
-
-.loyalty-join.checked-state #loyalty_checkbox {
-  background: #008844;
-  border: none;
-  border-radius: 3px;
-}
-
-.loyalty-join.checked-state #loyalty_checkbox::after {
-  content: "";
-  position: absolute;
-  border: 1px solid #FFFFFF;
-  width: {{ checkmark_width }}px;
-  height: {{ checkmark_height }}px;
-  border-top: 0;
-  border-right: 0;
-  transform: rotate(-45deg);
-  left: {{ checkmark_left }}px;
-  top: {{ checkmark_top }}px;
-}
-
-.loyalty-content {
-  display: flex;
-  align-items: flex-start;
-  flex: 1 1 auto;
-  width: 100%;
-  min-width: 0;
-}
-
-.loyalty-copy {
-  width: 100%;
-  font-style: normal;
-  font-weight: {{ text_font_weight }};
-  font-size: {{ font_size }}px;
-  line-height: {{ user_line_height }};
-  color: {{ label_col }};
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
-  hyphens: auto;
-}
-
-.loyalty-copy-text {
-  white-space: nowrap;
-  flex: 0 1 auto;
-}
-
-.loyalty-earn {
-  display: inline;
-  font-weight: inherit;
-  font-size: {{ font_size }}px;
-  line-height: inherit;
-}
-
-.loyalty-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  vertical-align: middle;
-  padding: 2px 6px 4px;
-  height: {{ pill_height }}px;
-  background: {{ pill_bg_col }};
-  border-radius: 100px;
-  font-style: normal;
-  font-weight: {{ pill_font_weight }};
-  font-size: {{ font_size }}px;
-  line-height: 1;
-  color: {{ pill_text_col }};
-  white-space: nowrap;
-  margin: 0 2px;
-}
-
-.loyalty-program {
-  display: inline;
-  font-size: {{ font_size }}px;
-  line-height: inherit;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
-  hyphens: auto;
-}
-
-.loyalty-join.member-state {
-  padding-left: 12px;
-}
-
-.loyalty-join.member-state .loyalty-content {
-  margin-left: 0;
-}
-
-.member-state #loyalty_checkbox {
-  display: none;
-}
-
-@keyframes skeletonPulse {
-  0% { opacity: 0.6; }
-  50% { opacity: 0.8; }
-  100% { opacity: 0.6; }
-}
-
-.skeleton-loading .loyalty-earn,
-.skeleton-loading .loyalty-program,
-.skeleton-loading .loyalty-pill {
-  color: transparent !important;
-  background-color: #E6E6E6;
-  border-radius: 3px;
-  position: relative;
-  overflow: hidden;
-  animation: skeletonPulse 1.5s ease-in-out infinite;
-}
-
-.skeleton-loading .loyalty-pill {
-  background-color: {{ pill_bg_col }};
-}
-
-.points-loading .loyalty-pill {
-  color: transparent !important;
-  background-color: {{ pill_bg_col }};
-  position: relative;
-  overflow: hidden;
-  animation: skeletonPulse 1.5s ease-in-out infinite;
-}
-
-@media screen and (max-width: 749px) {
-  .loyalty-join {
-    width: 100%;
-  }
-  .loyalty-copy {
-    font-size: {{ mobile_font_size }}px;
-    line-height: {{ user_line_height }};
-  }
-  .loyalty-earn, .loyalty-program, .loyalty-pill {
-    font-size: {{ mobile_font_size }}px;
-  }
-  .loyalty-pill {
-    line-height: {{ pill_height }}px;
-  }
-}
-</style>
-
-{%- comment -%}
-  Points-excluded collections (EKD-3187): each cart line's product, price and collections, for the
-  script to leave excluded products out of the estimate. The box starts invisible (data-pending)
-  only when every line could turn out to be excluded — some line is in a collection and the cart
-  total less those lines is nothing — so it never flashes an earn promise before hiding. Cashback
-  only also starts invisible: it hides without a cashback rate, and its skeleton reads as points.
-  data-collections-view: keep it when templates/product.ethos-collections.liquid is installed
-  (needed for drawers the theme builds in JavaScript); delete it otherwise.
-  Every variable is ethos_-prefixed so nothing in the theme's drawer file is overwritten.
-{%- endcomment -%}
-{%- assign ethos_has_collected_line = false -%}
-{%- assign ethos_collected_cents = 0 -%}
-{%- capture ethos_cart_lines -%}
-[{%- for ethos_item in cart.items -%}
-{%- if ethos_item.product.collections.size > 0 -%}{%- assign ethos_has_collected_line = true -%}{%- assign ethos_collected_cents = ethos_collected_cents | plus: ethos_item.final_line_price -%}{%- endif -%}
-{"product_id":{{ ethos_item.product_id | json }},"final_line_price":{{ ethos_item.final_line_price | json }},"collection_ids":{{ ethos_item.product.collections | map: 'id' | json }} }{%- unless forloop.last -%},{%- endunless -%}
-{%- endfor -%}]
-{%- endcapture -%}
-{%- assign ethos_uncollected_cents = cart.total_price | minus: ethos_collected_cents -%}
-{%- assign ethos_pending = false -%}
-{%- if ethos_has_collected_line and ethos_uncollected_cents <= 0 -%}{%- assign ethos_pending = true -%}{%- endif -%}
-{%- if ethos_reward_display == 'cashback' -%}{%- assign ethos_pending = true -%}{%- endif -%}
-
-<loyalty-join
-  data-cart-total="{{ cart.total_price | divided_by: 100.0 }}"
-  data-cart-lines="{{ ethos_cart_lines | escape }}"
-  data-collections-view="ethos-collections"
-  {% if ethos_pending %}data-pending="true"{% endif %}
-  data-reward-display="{{ ethos_reward_display | escape }}"
-  data-points-label="{{ ethos_points_label | escape }}"
-  data-cashback-label="{{ ethos_cashback_label | escape }}"
-  data-reward-connector="{{ ethos_reward_connector | escape }}"
-  data-currency="{{ cart.currency.iso_code }}"
-  data-locale="{{ request.locale.iso_code }}"
-  data-taxes-included="{{ cart.taxes_included }}"
-  data-copy-member="{{ "You'll earn [AMOUNT] points for this order by being a Club Loulou member!" | escape }}"
-  data-copy-non-member="{{ "Earn [AMOUNT] points for this order by joining Club Loulou!!!" | escape }}"
-  data-marketplace-api="{% if request.host contains 'myshopify.com' or request.host contains 'localhost' %}https://marketplaceapi.heyethos.dev{% else %}https://marketplaceapi.heyethos.com{% endif %}"
-  data-store-info='{"domain":{{ shop.domain | json }},"permanent_domain":{{ shop.permanent_domain | json }},"name":{{ shop.name | json }}}'
-  {% if customer %}data-customer='{"id":{{ customer.id | json }},"email":{{ customer.email | json }}}'{% endif %}
-  {% if cart.attributes.loyalty_join_intent == 'true' %}data-join-intent="true"{% endif %}>
-</loyalty-join>
-<!-- End join from checkout ethos extension -->
+    
+    <style>
+    {% assign label_col = block.settings.label_text_color | default: '#4D4D4D' %}
+    {% assign pill_text_col = '#ffffff' | default: '#1673B0' %}
+    {% assign pill_bg_col = '#6a8b95' | default: '#F0F5FF' %}
+    {% assign bg_col = '#f4d8ca' | default: 'transparent' %}
+    {% assign scale_percent = block.settings.component_scale | default: 100 %}
+    {% assign scale = scale_percent | divided_by: 100.0 %}
+    {% assign user_font_size = block.settings.font_size | default: 12 %}
+    {% assign user_line_height = block.settings.line_height | default: 1.3 %}
+    {% assign text_font_weight = block.settings.text_font_weight | default: 500 %}
+    {% assign pill_font_weight = block.settings.pill_font_weight | default: 600 %}
+    {% assign text_align = block.settings.text_alignment | default: 'left' %}
+    
+    {% comment %} Base sizes (at 100% scale) {% endcomment %}
+    {% assign base_min_height = 32 %}
+    {% assign base_padding_v = 8 %}
+    {% assign base_padding_h = 12 %}
+    {% assign base_checkbox_size = 13 %}
+    {% assign base_pill_height = 16 %}
+    {% assign base_gap = 8 %}
+    
+    {% comment %} Scaled sizes {% endcomment %}
+    {% assign font_size = user_font_size | times: scale | round %}
+    {% assign min_height = base_min_height | times: scale | round %}
+    {% assign padding_v = base_padding_v | times: scale | round %}
+    {% assign padding_h = base_padding_h | times: scale | round %}
+    {% assign checkbox_size = base_checkbox_size | times: scale | round %}
+    {% assign pill_height = base_pill_height | times: scale | round %}
+    {% assign gap = base_gap | times: scale | round %}
+    
+    {% comment %} Checkbox checkmark scaling {% endcomment %}
+    {% assign checkmark_width = 6 | times: scale | round %}
+    {% assign checkmark_height = 3 | times: scale | round %}
+    {% assign checkmark_left = 3 | times: scale | round %}
+    {% assign checkmark_top = 4 | times: scale | round %}
+    
+    {% assign mobile_font_size = font_size | minus: 1 %}
+  
+    .loyalty-join {
+      display: flex;
+      flex-direction: row;
+      align-items: flex-start;
+      gap: {{ gap }}px;
+      width: 100%;
+      min-height: {{ min_height }}px;
+      background: {{ bg_col }};
+      position: relative;
+      box-sizing: border-box;
+      margin: 8px 0 4px 0;
+      padding: {{ padding_v }}px {{ padding_h }}px;
+      border-radius: 6px;
+      overflow: hidden;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      text-align: {{ text_align }};
+      {% if text_align == 'center' %}
+      justify-content: center;
+      {% elsif text_align == 'right' %}
+      justify-content: flex-end;
+      {% endif %}
+    }
+  
+    #loyalty_checkbox {
+      width: {{ checkbox_size }}px;
+      height: {{ checkbox_size }}px;
+      flex: 0 0 {{ checkbox_size }}px;
+      order: 0;
+      cursor: pointer;
+      appearance: none;
+      -webkit-appearance: none;
+      -moz-appearance: none;
+      box-sizing: border-box;
+      background: #FFFFFF;
+      border: 1px solid #4D4D4D;
+      box-shadow: 0px 1px 2px rgba(17, 24, 39, 0.05);
+      border-radius: 3px;
+      position: relative;
+      margin: {{ font_size | divided_by: 4 | round }}px 2px 0 0;
+      transition: all 0.2s ease;
+    }
+  
+    #loyalty_checkbox:focus {
+      outline: 2px solid #0066cc;
+      outline-offset: 2px;
+      border-color: #0066cc;
+    }
+  
+    #loyalty_checkbox:hover {
+      border-color: #1673B0;
+      box-shadow: 0px 2px 4px rgba(17, 24, 39, 0.1);
+    }
+  
+    #loyalty_checkbox:checked {
+      background: #1673B0;
+      border: none;
+      border-radius: 3px;
+    }
+  
+    #loyalty_checkbox:checked::after {
+      content: "";
+      position: absolute;
+      border: 1px solid #FFFFFF;
+      width: {{ checkmark_width }}px;
+      height: {{ checkmark_height }}px;
+      border-top: 0;
+      border-right: 0;
+      transform: rotate(-45deg);
+      left: {{ checkmark_left }}px;
+      top: {{ checkmark_top }}px;
+    }
+    
+    .loyalty-join.checked-state #loyalty_checkbox {
+      background: #1673B0;
+      border: none;
+      border-radius: 3px;
+    }
+    
+    .loyalty-join.checked-state #loyalty_checkbox::after {
+      content: "";
+      position: absolute;
+      border: 1px solid #FFFFFF;
+      width: {{ checkmark_width }}px;
+      height: {{ checkmark_height }}px;
+      border-top: 0;
+      border-right: 0;
+      transform: rotate(-45deg);
+      left: {{ checkmark_left }}px;
+      top: {{ checkmark_top }}px;
+    }
+  
+    .loyalty-content {
+      display: flex;
+      align-items: flex-start;
+      flex: 1 1 auto;
+      width: 100%;
+      min-width: 0;
+    }
+  
+    .loyalty-copy {
+      width: 100%;
+      font-style: normal;
+      font-weight: {{ text_font_weight }};
+      font-size: {{ font_size }}px;
+      line-height: {{ user_line_height }};
+      color: {{ label_col }};
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      hyphens: auto;
+    }
+  
+    .loyalty-copy-text {
+      white-space: nowrap;
+      flex: 0 1 auto;
+    }
+  
+    .loyalty-earn {
+      display: inline;
+      font-weight: inherit;
+      font-size: {{ font_size }}px;
+      line-height: inherit;
+    }
+  
+    .loyalty-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      vertical-align: middle;
+      padding: 2px 6px 4px;
+      height: {{ pill_height }}px;
+      background: {{ pill_bg_col }};
+      border-radius: 100px;
+      font-style: normal;
+      font-weight: {{ pill_font_weight }};
+      font-size: {{ font_size }}px;
+      line-height: 1;
+      color: {{ pill_text_col }};
+      white-space: nowrap;
+      margin: 0 2px;
+    }
+  
+    .loyalty-program {
+      display: inline;
+      font-size: {{ font_size }}px;
+      line-height: inherit;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      hyphens: auto;
+    }
+  
+    .loyalty-join.member-state {
+      padding-left: 12px;
+    }
+    
+    .loyalty-join.member-state .loyalty-content {
+      margin-left: 0;
+    }
+    
+    .member-state #loyalty_checkbox {
+      display: none;
+    }
+  
+    @keyframes skeletonPulse {
+      0% { opacity: 0.6; }
+      50% { opacity: 0.8; }
+      100% { opacity: 0.6; }
+    }
+    
+    .skeleton-loading .loyalty-earn,
+    .skeleton-loading .loyalty-program,
+    .skeleton-loading .loyalty-pill {
+      color: transparent !important;
+      background-color: #E6E6E6;
+      border-radius: 3px;
+      position: relative;
+      overflow: hidden;
+      animation: skeletonPulse 1.5s ease-in-out infinite;
+    }
+    
+    .skeleton-loading .loyalty-pill {
+      background-color: {{ pill_bg_col }};
+    }
+    
+    .points-loading .loyalty-pill {
+      color: transparent !important;
+      background-color: {{ pill_bg_col }};
+      position: relative;
+      overflow: hidden;
+      animation: skeletonPulse 1.5s ease-in-out infinite;
+    }
+  
+    @media screen and (max-width: 749px) {
+      .loyalty-join {
+        width: 100%;
+      }
+      .loyalty-copy {
+        font-size: {{ mobile_font_size }}px;
+        line-height: {{ user_line_height }};
+      }
+      .loyalty-earn, .loyalty-program, .loyalty-pill {
+        font-size: {{ mobile_font_size }}px;
+      }
+      .loyalty-pill {
+        line-height: {{ pill_height }}px;
+      }
+    }
+  </style>
+    
+    <loyalty-join
+      data-cart-total="{{ cart.total_price | divided_by: 100.0 }}"
+      data-copy-member="{{ 'loulou.points_member' | t | escape }}"
+      data-copy-non-member="{{ 'loulou.points_non_member' | t | escape }}"
+      data-marketplace-api="{% if request.host contains 'myshopify.com' or request.host contains 'localhost' %}https://marketplaceapi.heyethos.dev{% else %}https://marketplaceapi.heyethos.com{% endif %}"
+      data-store-info='{"domain":{{ shop.domain | json }},"permanent_domain":{{ shop.permanent_domain | json }},"name":{{ shop.name | json }}}'
+      {% if customer %}data-customer='{"id":{{ customer.id | json }},"email":{{ customer.email | json }}}'{% endif %}
+      {% if cart.attributes.loyalty_join_intent == 'true' %}data-join-intent="true"{% endif %}>
+    </loyalty-join>
+  <!-- End join from checkout ethos extension -->
 
           
 
