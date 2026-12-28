@@ -41,22 +41,29 @@
   {%- assign has_new_prints = false -%}
   {%- assign has_core_prints = false -%}
   {%- assign has_sale_prints = false -%}
+  {%- assign sale_ids = '|' -%}
 
   {%- for sibling in sibs_collection.products -%}
     {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+    {%- comment %} On sale = any size priced below its compare-at price, or tagged sale {%- endcomment -%}
+    {%- assign sib_on_sale = false -%}
+    {%- if sib_tags contains '|sale|' -%}
+      {%- assign sib_on_sale = true -%}
+    {%- elsif sibling.compare_at_price_max > 0 -%}
+      {%- for v in sibling.variants -%}
+        {%- if v.compare_at_price > v.price -%}{%- assign sib_on_sale = true -%}{%- break -%}{%- endif -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {%- if sib_on_sale -%}{%- assign sale_ids = sale_ids | append: sibling.id | append: '|' -%}{%- endif -%}
     {%- unless sib_tags contains '|hidden|' -%}
-      {%- comment %} Seasonal tab shows: seasonal products, or new products that are NOT also core (Core+New lives on the Core tab) {%- endcomment -%}
-      {%- if sib_tags contains '|seasonal|' -%}
+      {%- comment %} Seasonal tab shows: all new products (including Core+New) and seasonal products {%- endcomment -%}
+      {%- if sib_tags contains '|seasonal|' or sib_tags contains '|new|' -%}
         {%- assign has_new_prints = true -%}
-      {%- elsif sib_tags contains '|new|' -%}
-        {%- unless sib_tags contains '|core|' -%}
-          {%- assign has_new_prints = true -%}
-        {%- endunless -%}
       {%- endif -%}
       {%- if sib_tags contains '|core|' -%}
         {%- assign has_core_prints = true -%}
       {%- endif -%}
-      {%- if sib_tags contains '|sale|' -%}
+      {%- if sib_on_sale -%}
         {%- assign has_sale_prints = true -%}
       {%- endif -%}
     {%- endunless -%}
@@ -89,6 +96,11 @@
     {%- elsif has_core_prints -%}{%- assign current_tab = 'core' -%}
     {%- elsif has_sale_prints -%}{%- assign current_tab = 'sale' -%}
     {%- endif -%}
+  {%- endif -%}
+
+  {%- comment %} The All tab opens by default whenever it is shown. The current product is highlighted inside it. {%- endcomment -%}
+  {%- if show_all_tab -%}
+    {%- assign current_tab = 'all' -%}
   {%- endif -%}
 
   <div class="sibling-tabs" data-sibling-tabs>
@@ -125,9 +137,9 @@
       {%- endif -%}
       {%- if show_all_tab -%}
         <button
-          class="sibling-tabs__tab"
+          class="sibling-tabs__tab{% if current_tab == 'all' %} is-active{% endif %}"
           role="tab"
-          aria-selected="false"
+          aria-selected="{% if current_tab == 'all' %}true{% else %}false{% endif %}"
           data-tab="all">
           All
         </button>
@@ -147,14 +159,17 @@
     {% comment %} Tab Panels {% endcomment %}
 
     {%- if show_all_tab -%}
-      <div class="sibling-tabs__panel" data-panel="all" role="tabpanel">
+      <div class="sibling-tabs__panel{% if current_tab == 'all' %} is-active{% endif %}" data-panel="all" role="tabpanel">
         <div class="option-selector__btns variant-grid-compact">
 
           {% comment %} 1: New — in stock {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
-              {%- if sib_tags contains '|new|' and sibling.available -%}
+              {%- if sib_tags contains '|new|' and sibling.available and sib_on_sale == false -%}
                 <a href="{{ sibling.url }}"
                   class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
                   data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
@@ -177,8 +192,11 @@
           {% comment %} 2: Core (not new, not sale) — in stock {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
-              {%- unless sib_tags contains '|new|' or sib_tags contains '|sale|' -%}
+              {%- unless sib_tags contains '|new|' or sib_on_sale -%}
                 {%- if sibling.available -%}
                   <a href="{{ sibling.url }}"
                     class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
@@ -202,8 +220,11 @@
           {% comment %} 3: Sale — in stock {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
-              {%- if sib_tags contains '|sale|' and sibling.available -%}
+              {%- if sib_on_sale and sibling.available -%}
                 <a href="{{ sibling.url }}"
                   class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
                   data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
@@ -226,6 +247,9 @@
           {% comment %} 4: All sold out — last {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
               {%- unless sibling.available -%}
                 <a href="{{ sibling.url }}"
@@ -256,16 +280,23 @@
       <div class="sibling-tabs__panel{% if current_tab == 'new' %} is-active{% endif %}" data-panel="new" role="tabpanel">
         <div class="option-selector__btns variant-grid-compact">
 
-          {% comment %} Seasonal Tab - New prints (excludes Core+New — those show on the Core tab only) {% endcomment %}
+          {% comment %} Seasonal Tab - New prints (all new, including Core+New) {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
-            {%- unless sib_tags contains '|hidden|' or sib_tags contains '|core|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
+            {%- unless sib_tags contains '|hidden|' -%}
               {%- if sib_tags contains '|new|' and sibling.available -%}
                 <a href="{{ sibling.url }}"
                   class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
                   data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
                   {% if sibling.handle == product.handle %}data-selected="true"{% endif %}>
-                  <div class="opt-label__tag product-label--new">NEW</div>
+                  {%- if sib_on_sale -%}
+                    <div class="opt-label__tag product-label--sale">SALE</div>
+                  {%- else -%}
+                    <div class="opt-label__tag product-label--new">NEW</div>
+                  {%- endif -%}
                   <div class="overflow_hidden">
                     <div class="opt-label__media media">
                       {%- if sibling.metafields.custom.design.value.colour_pattern.value.image.value != blank and sibling.metafields.custom.product_template.value.hide_swatch_image.value != true -%}
@@ -280,15 +311,21 @@
             {%- endunless -%}
           {%- endfor -%}
 
-          {% comment %} Seasonal Tab - Seasonal prints (not Core) {% endcomment %}
+          {% comment %} Seasonal Tab - Seasonal prints (skips New, already shown in the New loop above) {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
-            {%- unless sib_tags contains '|hidden|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
+            {%- unless sib_tags contains '|hidden|' or sib_tags contains '|new|' -%}
               {%- if sib_tags contains '|seasonal|' and sibling.available -%}
                 <a href="{{ sibling.url }}"
                   class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
                   data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
                   {% if sibling.handle == product.handle %}data-selected="true"{% endif %}>
+                  {%- if sib_on_sale -%}
+                    <div class="opt-label__tag product-label--sale">SALE</div>
+                  {%- endif -%}
                   <div class="overflow_hidden">
                     <div class="opt-label__media media">
                       {%- if sibling.metafields.custom.design.value.colour_pattern.value.image.value != blank and sibling.metafields.custom.product_template.value.hide_swatch_image.value != true -%}
@@ -306,11 +343,12 @@
           {% comment %} Seasonal Tab - Sold Out {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
               {%- unless sibling.available -%}
-                {%- if sib_tags contains '|new|' and sib_tags contains '|core|' -%}
-                  {%- comment %} Core+New sold out — shown on the Core tab only, skip here {%- endcomment -%}
-                {%- elsif sib_tags contains '|seasonal|' or sib_tags contains '|new|' -%}
+                {%- if sib_tags contains '|seasonal|' or sib_tags contains '|new|' -%}
                   <a href="{{ sibling.url }}"
                     class="opt-label opt-label--image sold-out {% if sibling.handle == product.handle %}is-active{% endif %}"
                     data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
@@ -338,16 +376,52 @@
       <div class="sibling-tabs__panel{% if current_tab == 'core' %} is-active{% endif %}" data-panel="core" role="tabpanel">
         <div class="option-selector__btns variant-grid-compact">
 
-          {% comment %} Core Tab - Core prints (includes Core+New; excludes Sale) — in stock {% endcomment %}
+          {% comment %} Core Tab - Core+New prints first (matches All tab ordering) — in stock {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' or sib_tags contains '|sale|' -%}
+              {%- if sib_tags contains '|core|' and sib_tags contains '|new|' and sibling.available -%}
+                <a href="{{ sibling.url }}"
+                  class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
+                  data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
+                  {% if sibling.handle == product.handle %}data-selected="true"{% endif %}>
+                  {%- if sib_on_sale -%}
+                    <div class="opt-label__tag product-label--sale">SALE</div>
+                  {%- else -%}
+                    <div class="opt-label__tag product-label--new">NEW</div>
+                  {%- endif -%}
+                  <div class="overflow_hidden">
+                    <div class="opt-label__media media">
+                      {%- if sibling.metafields.custom.design.value.colour_pattern.value.image.value != blank and sibling.metafields.custom.product_template.value.hide_swatch_image.value != true -%}
+                        {%- render 'image', image: sibling.metafields.custom.design.value.colour_pattern.value.image.value, sizes: img_sizes, widths: img_widths, custom_aspect_ratio: img_aspect_ratio, custom_crop: img_crop_align -%}
+                      {%- else -%}
+                        {%- render 'image', image: sibling.images.first, sizes: img_sizes, widths: img_widths, custom_aspect_ratio: img_aspect_ratio, custom_crop: img_crop_align -%}
+                      {%- endif -%}
+                    </div>
+                  </div>
+                </a>
+              {%- endif -%}
+            {%- endunless -%}
+          {%- endfor -%}
+
+          {% comment %} Core Tab - remaining Core prints (not new, not sale) — in stock {% endcomment %}
+          {%- for sibling in sibs_collection.products -%}
+            {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
+            {%- unless sib_tags contains '|hidden|' or sib_tags contains '|sale|' or sib_tags contains '|new|' -%}
               {%- if sib_tags contains '|core|' and sibling.available -%}
                 <a href="{{ sibling.url }}"
                   class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
                   data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
                   {% if sibling.handle == product.handle %}data-selected="true"{% endif %}>
-                  {%- if sib_tags contains '|new|' -%}<div class="opt-label__tag product-label--new">NEW</div>{%- endif -%}
+                  {%- if sib_on_sale -%}
+                    <div class="opt-label__tag product-label--sale">SALE</div>
+                  {%- endif -%}
                   <div class="overflow_hidden">
                     <div class="opt-label__media media">
                       {%- if sibling.metafields.custom.design.value.colour_pattern.value.image.value != blank and sibling.metafields.custom.product_template.value.hide_swatch_image.value != true -%}
@@ -367,6 +441,9 @@
           {% comment %} Core Tab - sold out prints {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
               {%- unless sibling.available -%}
                 {%- if sib_tags contains '|core|' -%}
@@ -399,8 +476,11 @@
           {% comment %} 3: Sale — in stock {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
-              {%- if sib_tags contains '|sale|' and sibling.available -%}
+              {%- if sib_on_sale and sibling.available -%}
                 <a href="{{ sibling.url }}"
                   class="opt-label opt-label--image {% if sibling.handle == product.handle %}is-active{% endif %}"
                   data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
@@ -423,9 +503,12 @@
           {% comment %} 4: All sold out — last {% endcomment %}
           {%- for sibling in sibs_collection.products -%}
             {%- assign sib_tags = sibling.tags | join: '|' | downcase | prepend: '|' | append: '|' -%}
+            {%- assign sib_key = sibling.id | prepend: '|' | append: '|' -%}
+            {%- assign sib_on_sale = false -%}
+            {%- if sale_ids contains sib_key -%}{%- assign sib_on_sale = true -%}{%- endif -%}
             {%- unless sib_tags contains '|hidden|' -%}
               {%- unless sibling.available -%}
-                {%- if sib_tags contains '|sale|' -%}
+                {%- if sib_on_sale -%}
                   <a href="{{ sibling.url }}"
                     class="opt-label opt-label--image sold-out {% if sibling.handle == product.handle %}is-active{% endif %}"
                     data-color="{{ sibling.metafields.custom.design.value.name.value | default: sibling.title | split: ' - ' | last | strip }}"
@@ -449,7 +532,47 @@
       </div>
     {%- endif -%}
 
+    {%- comment %} Prints start as two rows with the current print first. The button only shows when there are more. {%- endcomment -%}
+    <button type="button" class="sibling-tabs__more" data-see-all-prints hidden>
+      {%- if request.locale.iso_code == 'fr' -%}Voir tous les imprimés{%- else -%}See All Prints{%- endif -%}
+    </button>
   </div>{% comment %} end .sibling-tabs {% endcomment %}
+  <script>
+    (function () {
+      var ROWS = 2;
+      var container = document.currentScript.previousElementSibling;
+      var more = container.querySelector('[data-see-all-prints]');
+      var grids = container.querySelectorAll('.variant-grid-compact');
+      var expanded = false;
+
+      grids.forEach(function (grid) {
+        var current = grid.querySelector('.opt-label--image.is-active');
+        if (current) grid.prepend(current);
+      });
+
+      function update() {
+        var grid = container.querySelector('.sibling-tabs__panel.is-active .variant-grid-compact');
+        if (!grid || !grid.offsetWidth) return;
+        var limit = getComputedStyle(grid).gridTemplateColumns.split(' ').length * ROWS;
+        Array.from(grid.children).forEach(function (swatch, i) {
+          swatch.classList.toggle('is-extra-print', !expanded && i >= limit);
+        });
+        more.hidden = expanded || grid.children.length <= limit;
+      }
+
+      more.addEventListener('click', function () {
+        var firstExtra = container.querySelector('.sibling-tabs__panel.is-active .is-extra-print');
+        expanded = true;
+        update();
+        if (firstExtra) firstExtra.focus({ preventScroll: true });
+      });
+      container.querySelectorAll('.sibling-tabs__tab').forEach(function (tab) {
+        tab.addEventListener('click', function () { setTimeout(update, 0); });
+      });
+      update();
+      new ResizeObserver(update).observe(container);
+    })();
+  </script>
 
 {% endif %}
 
@@ -505,21 +628,33 @@
             assign is_dropdown = true
           endif
 
+          assign size_chart_modal = 'size-chart-' | append: product.id | append: '-' | append: section.id
+          assign size_chart_url = block.settings.size_chart_page.url
           if block.settings.enable_size_chart and block.settings.size_chart_variant == option.name and block.settings.size_chart_page != blank
             assign show_size_chart = true
+          elsif block.settings.enable_size_chart
+            # Bundle options name the item they size ("Sleeper Size", "0.5 TOG Sleep Bag Size")
+            capture option_guide
+              render 'size-guide-handle', option_name: option.name
+            endcapture
+            if option_guide != blank and pages[option_guide].id != blank
+              assign show_size_chart = true
+              assign size_chart_modal = 'size-guide-' | append: option_guide | append: '-' | append: product.id | append: '-' | append: section.id
+              assign size_chart_url = pages[option_guide].url
+            endif
           endif
         -%}
 
         {%- if show_size_chart -%}
           {%- capture size_chart_link -%}
-            <modal-opener class="no-js-hidden" data-modal="size-chart-{{ product.id }}-{{ section.id }}">
+            <modal-opener class="no-js-hidden" data-modal="{{ size_chart_modal }}">
               <button type="button" class="link block text-sm size-chart-link" aria-haspopup="dialog">
                 <span class="size-chart-link__icon">{%- render 'icon', icon: 'ruler', size: 'small' -%}</span>
                 <span class="size-chart-link__text underline">{{- block.settings.size_chart_label -}}</span>
               </button>
             </modal-opener>
             <noscript>
-              <a href="{{ block.settings.size_chart_page.url }}" class="link">{{ block.settings.size_chart_label }}</a>
+              <a href="{{ size_chart_url }}" class="link">{{ block.settings.size_chart_label }}</a>
             </noscript>
           {%- endcapture -%}
         {%- endif -%}
@@ -832,6 +967,27 @@
 
 .sibling-tabs .sold-out .theme-img {
   opacity: 30%;
+}
+
+/* Two-row limit + See All Prints */
+.sibling-tabs .opt-label--image.is-extra-print {
+  display: none;
+}
+.sibling-tabs__more {
+  display: block;
+  margin: 12px auto 0;
+  padding: 10px 16px;
+  background: none;
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 1rem;
+  color: #4F676E;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sibling-tabs__more[hidden] {
+  display: none;
 }
 
 /* Bottom margin matches .option-selector */
