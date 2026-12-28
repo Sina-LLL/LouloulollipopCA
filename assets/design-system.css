@@ -3092,3 +3092,5 @@ h2.bundle-product-title {
 .cts__add { padding: 0 12px; }
 .cts__img .product-label-container { top: 3px; left: 3px; right: 3px; }
 .cts__img .product-label--sale > span { font-size: 9px; padding: 2px 4px; }
+/* Only the sale badge fits the 56px photo; longer labels (Personalize It, Limited Edition) get cut off */
+.cts__img .product-label:not(.product-label--sale) { display: none; }
