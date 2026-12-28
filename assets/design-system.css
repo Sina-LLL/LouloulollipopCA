@@ -3048,18 +3048,23 @@ h2.bundle-product-title {
   .template-suffix-corporate-gifting .hgg-hero__img { aspect-ratio: 1 / 1; }
 }
 
-/* PDP zoom gallery, desktop: thumbnails sit in their own strip under the photo, all the same 3:4 tile.
+/* PDP zoom gallery: thumbnails sit in their own strip under the photo, all the same 3:4 tile.
    main.js sizes the photo from the gallery-viewer box, so shortening the box makes the photo fit above the strip. */
+.gallery-viewer:not(.gallery-viewer--single-image) { height: calc(100% - 96px); }
+.gallery-viewer:not(.gallery-viewer--single-image) .gallery-viewer__zoom-container { overflow: hidden; }
+.gallery-viewer__thumbs {
+  top: 100%; bottom: auto; left: 0; width: 100%; height: 96px; padding: 16px 12px;
+  display: flex; justify-content: safe center; align-items: center; gap: 8px; overflow: auto hidden; scrollbar-width: none;
+}
+.gallery-viewer__thumb,
+.gallery-viewer__thumb:not(:first-child) { flex: 0 0 48px; width: 48px; height: 64px; margin: 0; padding: 0; background: none; }
+.gallery-viewer__thumb .gallery-viewer__thumb-img { display: block; width: 100%; height: 100%; margin: 0; object-fit: cover; object-position: center; }
+.gallery-viewer__thumb--active { outline: 2px solid #1D1D1D; outline-offset: 2px; }
+.gallery-viewer__thumb--active::after { display: none; }
 @media (min-width: 768px) {
   .gallery-viewer:not(.gallery-viewer--single-image) { top: 24px; height: calc(100% - 160px); }
-  .gallery-viewer:not(.gallery-viewer--single-image) .gallery-viewer__zoom-container { overflow: hidden; }
-  .gallery-viewer__thumbs {
-    top: 100%; bottom: auto; left: 0; width: 100%; height: 136px; padding: 20px 24px;
-    display: flex; justify-content: safe center; align-items: center; gap: 12px; overflow: auto hidden;
-  }
+  .gallery-viewer__thumbs { height: 136px; padding: 20px 24px; gap: 12px; scrollbar-width: auto; }
   .gallery-viewer__thumb,
-  .gallery-viewer__thumb:not(:first-child) { flex: 0 0 72px; width: 72px; height: 96px; margin: 0; padding: 0; background: none; }
-  .gallery-viewer__thumb .gallery-viewer__thumb-img { display: block; width: 100%; height: 100%; margin: 0; object-fit: cover; object-position: center; }
-  .gallery-viewer__thumb--active { outline: 2px solid #1D1D1D; outline-offset: 3px; }
-  .gallery-viewer__thumb--active::after { display: none; }
+  .gallery-viewer__thumb:not(:first-child) { flex-basis: 72px; width: 72px; height: 96px; }
+  .gallery-viewer__thumb--active { outline-offset: 3px; }
 }
