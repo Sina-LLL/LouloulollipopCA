@@ -471,7 +471,47 @@
       </div>
     {%- endif -%}
 
+    {%- comment %} Prints start as two rows with the current print first. The button only shows when there are more. {%- endcomment -%}
+    <button type="button" class="sibling-tabs__more" data-see-all-prints hidden>
+      {%- if request.locale.iso_code == 'fr' -%}Voir tous les imprimés{%- else -%}See All Prints{%- endif -%}
+    </button>
   </div>{% comment %} end .sibling-tabs {% endcomment %}
+  <script>
+    (function () {
+      var ROWS = 2;
+      var container = document.currentScript.previousElementSibling;
+      var more = container.querySelector('[data-see-all-prints]');
+      var grids = container.querySelectorAll('.variant-grid-compact');
+      var expanded = false;
+
+      grids.forEach(function (grid) {
+        var current = grid.querySelector('.opt-label--image.is-active');
+        if (current) grid.prepend(current);
+      });
+
+      function update() {
+        var grid = container.querySelector('.sibling-tabs__panel.is-active .variant-grid-compact');
+        if (!grid || !grid.offsetWidth) return;
+        var limit = getComputedStyle(grid).gridTemplateColumns.split(' ').length * ROWS;
+        Array.from(grid.children).forEach(function (swatch, i) {
+          swatch.classList.toggle('is-extra-print', !expanded && i >= limit);
+        });
+        more.hidden = expanded || grid.children.length <= limit;
+      }
+
+      more.addEventListener('click', function () {
+        var firstExtra = container.querySelector('.sibling-tabs__panel.is-active .is-extra-print');
+        expanded = true;
+        update();
+        if (firstExtra) firstExtra.focus({ preventScroll: true });
+      });
+      container.querySelectorAll('.sibling-tabs__tab').forEach(function (tab) {
+        tab.addEventListener('click', function () { setTimeout(update, 0); });
+      });
+      update();
+      new ResizeObserver(update).observe(container);
+    })();
+  </script>
 
 {% endif %}
 
@@ -866,6 +906,27 @@
 
 .sibling-tabs .sold-out .theme-img {
   opacity: 30%;
+}
+
+/* Two-row limit + See All Prints */
+.sibling-tabs .opt-label--image.is-extra-print {
+  display: none;
+}
+.sibling-tabs__more {
+  display: block;
+  margin: 12px auto 0;
+  padding: 10px 16px;
+  background: none;
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 1rem;
+  color: #4F676E;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sibling-tabs__more[hidden] {
+  display: none;
 }
 
 /* Bottom margin matches .option-selector */

@@ -3068,3 +3068,12 @@ h2.bundle-product-title {
   .gallery-viewer__thumb:not(:first-child) { flex-basis: 72px; width: 72px; height: 96px; }
   .gallery-viewer__thumb--active { outline-offset: 3px; }
 }
+
+/* PDP price: slightly bigger, and same height before and after a size is picked.
+   variant-picker.js swaps the inner price spans for plain text, so size and line height sit on the parents it keeps. */
+.price-container .price__default { padding: 8px 0 4px; }
+.price-container .price__current { font-size: 1.25rem; font-weight: 500; line-height: 1.5; }
+.price-container .price__was { line-height: 1.5; }
+.price-container .price__current .price-value,
+.price-container .price__current .price-currency,
+.price-container .price__current .money { display: inline; font-size: inherit; font-weight: inherit; line-height: inherit; }
