@@ -3077,3 +3077,18 @@ h2.bundle-product-title {
 .price-container .price__current .price-value,
 .price-container .price__current .price-currency,
 .price-container .price__current .money { display: inline; font-size: inherit; font-weight: inherit; line-height: inherit; }
+
+/* Gift the Full Set (complete-the-set): compact rows, size + Add sit beside the price */
+.cts { margin-top: 16px; padding: 12px 0; }
+.cts__heading { margin-bottom: 8px; }
+.cts__list { gap: 10px; }
+.cts__item { align-items: center; gap: 10px; }
+.cts__img { flex-basis: 56px; width: 56px; aspect-ratio: 7 / 8; border-radius: 8px; }
+.cts__title { grid-column: 1 / -1; line-height: 1.3; }
+.cts__price { line-height: 1.25; }
+.cts__price s { display: block; margin-right: 0; }
+.cts__form { grid-column: 2; margin-top: 0; gap: 6px; }
+.cts .cts__select { min-width: 84px; padding: 0 26px 0 10px; background-position: right 9px center; }
+.cts__add { padding: 0 12px; }
+.cts__img .product-label-container { top: 3px; left: 3px; right: 3px; }
+.cts__img .product-label--sale > span { font-size: 9px; padding: 2px 4px; }
